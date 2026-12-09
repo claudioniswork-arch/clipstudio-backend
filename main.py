@@ -1,14 +1,56 @@
 
+import os
 import re
-from fastapi import FastAPI
+import uuid
+from urllib.parse import urlparse
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from youtube_transcript_api import YouTubeTranscriptApi
+
+
+# --------------------------------------------------
+# CONFIGURAÇÃO
+# --------------------------------------------------
+
+B2_KEY_ID = os.getenv("B2_KEY_ID")
+B2_APPLICATION_KEY = os.getenv("B2_APPLICATION_KEY")
+B2_BUCKET_NAME = os.getenv("B2_BUCKET_NAME")
+B2_ENDPOINT = os.getenv("B2_ENDPOINT")
+
+if not all([B2_KEY_ID, B2_APPLICATION_KEY, B2_BUCKET_NAME, B2_ENDPOINT]):
+    raise RuntimeError("Variáveis do Backblaze B2 não configuradas.")
+
+endpoint_host = urlparse(B2_ENDPOINT).hostname or ""
+region_match = re.search(r"s3[.-]([a-z0-9-]+)\.backblazeb2\.com", endpoint_host)
+
+if not region_match:
+    raise RuntimeError("B2_ENDPOINT inválido. Confira o endpoint S3 do bucket.")
+
+B2_REGION = region_match.group(1)
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url=B2_ENDPOINT,
+    region_name=B2_REGION,
+    aws_access_key_id=B2_KEY_ID,
+    aws_secret_access_key=B2_APPLICATION_KEY,
+    config=Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "path"},
+        connect_timeout=20,
+        read_timeout=60,
+        retries={"max_attempts": 3}
+    )
+)
 
 app = FastAPI(
     title="CLIPSTUDIO API",
-    description="Busca de legendas e identificação de possíveis melhores momentos.",
-    version="1.2.0"
+    version="2.0.0"
 )
 
 app.add_middleware(
@@ -17,25 +59,235 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["ETag"]
 )
 
 
+# --------------------------------------------------
+# MODELOS
+# --------------------------------------------------
+
+class CreateUploadRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content_type: str = "video/mp4"
+    file_size: int = Field(gt=0)
+
+
+class PartUrlRequest(BaseModel):
+    key: str
+    upload_id: str
+    part_number: int = Field(ge=1, le=10000)
+
+
+class CompletedPart(BaseModel):
+    PartNumber: int
+    ETag: str
+
+
+class CompleteUploadRequest(BaseModel):
+    key: str
+    upload_id: str
+    parts: list[CompletedPart]
+
+
+class CancelUploadRequest(BaseModel):
+    key: str
+    upload_id: str
+
+
+# --------------------------------------------------
+# UPLOAD MULTIPART
+# --------------------------------------------------
+
+PART_SIZE = 100 * 1024 * 1024  # 100 MB
+MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024  # 100 GB
+
+
+def validate_key(key: str):
+    if not key.startswith("videos/") or ".." in key:
+        raise HTTPException(400, "Chave de arquivo inválida.")
+
+
+@app.post("/uploads/create")
+def create_upload(data: CreateUploadRequest):
+    if data.file_size > MAX_FILE_SIZE:
+        raise HTTPException(413, "Arquivo maior que o limite de 100 GB.")
+
+    safe_name = re.sub(
+        r"[^a-zA-Z0-9._-]",
+        "_",
+        data.filename
+    )
+
+    key = f"videos/{uuid.uuid4().hex}_{safe_name}"
+
+    try:
+        result = s3.create_multipart_upload(
+            Bucket=B2_BUCKET_NAME,
+            Key=key,
+            ContentType=data.content_type
+        )
+
+        total_parts = (data.file_size + PART_SIZE - 1) // PART_SIZE
+
+        return {
+            "success": True,
+            "key": key,
+            "upload_id": result["UploadId"],
+            "part_size": PART_SIZE,
+            "total_parts": total_parts,
+            "message": "Upload iniciado."
+        }
+
+    except ClientError as error:
+        raise HTTPException(
+            502,
+            f"Não foi possível iniciar o upload: {error.response.get('Error', {}).get('Code', 'B2 error')}"
+        )
+
+
+@app.post("/uploads/part-url")
+def create_part_url(data: PartUrlRequest):
+    validate_key(data.key)
+
+    try:
+        url = s3.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": B2_BUCKET_NAME,
+                "Key": data.key,
+                "UploadId": data.upload_id,
+                "PartNumber": data.part_number
+            },
+            ExpiresIn=3600,
+            HttpMethod="PUT"
+        )
+
+        return {
+            "success": True,
+            "url": url,
+            "part_number": data.part_number
+        }
+
+    except ClientError:
+        raise HTTPException(502, "Não foi possível gerar o link da parte.")
+
+
+@app.post("/uploads/complete")
+def complete_upload(data: CompleteUploadRequest):
+    validate_key(data.key)
+
+    if not data.parts:
+        raise HTTPException(400, "Nenhuma parte foi enviada.")
+
+    parts = [
+        {
+            "PartNumber": part.PartNumber,
+            "ETag": part.ETag
+        }
+        for part in data.parts
+    ]
+
+    parts.sort(key=lambda item: item["PartNumber"])
+
+    expected = list(range(1, len(parts) + 1))
+    received = [part["PartNumber"] for part in parts]
+
+    if received != expected:
+        raise HTTPException(400, "A lista de partes está incompleta ou fora de ordem.")
+
+    try:
+        result = s3.complete_multipart_upload(
+            Bucket=B2_BUCKET_NAME,
+            Key=data.key,
+            UploadId=data.upload_id,
+            MultipartUpload={"Parts": parts}
+        )
+
+        return {
+            "success": True,
+            "key": data.key,
+            "etag": result.get("ETag"),
+            "message": "Vídeo armazenado com sucesso."
+        }
+
+    except ClientError as error:
+        raise HTTPException(
+            502,
+            f"Não foi possível finalizar o upload: {error.response.get('Error', {}).get('Code', 'B2 error')}"
+        )
+
+
+@app.post("/uploads/cancel")
+def cancel_upload(data: CancelUploadRequest):
+    validate_key(data.key)
+
+    try:
+        s3.abort_multipart_upload(
+            Bucket=B2_BUCKET_NAME,
+            Key=data.key,
+            UploadId=data.upload_id
+        )
+
+        return {
+            "success": True,
+            "message": "Upload cancelado."
+        }
+
+    except ClientError:
+        raise HTTPException(502, "Não foi possível cancelar o upload.")
+
+
+@app.get("/uploads/status")
+def upload_status(key: str):
+    validate_key(key)
+
+    try:
+        result = s3.head_object(
+            Bucket=B2_BUCKET_NAME,
+            Key=key
+        )
+
+        return {
+            "success": True,
+            "key": key,
+            "size": result.get("ContentLength", 0),
+            "content_type": result.get("ContentType")
+        }
+
+    except ClientError:
+        raise HTTPException(404, "Vídeo não encontrado.")
+
+
+# --------------------------------------------------
+# ANÁLISE DE TRANSCRIÇÃO (VERSÃO ATUAL)
+# --------------------------------------------------
+
+KEYWORDS = [
+    "kkkk", "haha", "risada", "engraçado", "incrível",
+    "absurdo", "nossa", "caramba", "meu deus",
+    "não acredito", "impossível", "surpresa", "melhor",
+    "pior", "atenção", "cuidado", "olha isso",
+    "wow", "omg", "amazing", "funny", "unbelievable"
+]
+
+
 class AnalyzeRequest(BaseModel):
-    url: str
+    url: str = ""
     transcript: str | None = None
     duration: int = Field(default=30, ge=15, le=180)
     quantity: int = Field(default=3, ge=1, le=20)
     format: str = "9:16"
     subtitleStyle: str = "dynamic"
-    template: str = "general"
+    template: str = "default"
 
 
-def get_video_id(url):
+def get_video_id(url: str):
     patterns = [
         r"(?:youtube\.com/watch\?v=)([a-zA-Z0-9_-]{11})",
         r"(?:youtu\.be/)([a-zA-Z0-9_-]{11})",
         r"(?:youtube\.com/shorts/)([a-zA-Z0-9_-]{11})",
-        r"(?:youtube\.com/embed/)([a-zA-Z0-9_-]{11})",
+        r"(?:youtube\.com/embed/)([a-zA-Z0-9_-]{11})"
     ]
 
     for pattern in patterns:
@@ -46,200 +298,92 @@ def get_video_id(url):
     return None
 
 
-KEYWORDS = [
-    "incrível", "impressionante", "surpreendente",
-    "não acredito", "meu deus", "engraçado",
-    "absurdo", "finalmente", "segredo", "descobri",
-    "melhor", "pior", "vitória", "erro", "surpresa",
-    "nunca", "primeira vez", "consegui", "impossível",
-    "caramba", "sério", "olha isso", "de repente",
-    "amazing", "unbelievable", "crazy", "secret",
-    "never", "finally", "incredible", "wow",
-    "what", "really", "surprise"
-]
-
-
-def score_text(text):
+def score_text(text: str):
     lower = text.lower()
-    score = 0
-
-    for keyword in KEYWORDS:
-        if keyword in lower:
-            score += 2
-
-    score += text.count("!") * 1.5
-    score += text.count("?")
-
-    words = text.split()
-
-    if len(words) > 20:
-        score += 1
-
-    if text.isupper() and len(text) > 10:
-        score += 1
-
-    return score
+    return sum(1 for word in KEYWORDS if word in lower)
 
 
 def find_moments(snippets, duration, quantity):
     if not snippets:
         return []
 
-    total_time = max(
-        item["start"] + item["duration"]
-        for item in snippets
-    )
-
-    step = max(10, duration // 2)
     candidates = []
+    step = max(5, duration // 2)
 
+    total_time = snippets[-1]["start"] + snippets[-1]["duration"]
     start = 0
 
     while start < total_time:
-        end = min(start + duration, total_time)
+        end = start + duration
 
-        text_parts = [
-            item["text"]
-            for item in snippets
+        selected = [
+            item for item in snippets
             if item["start"] < end
-            and item["start"] + item["duration"] > start
+            and item["start"] + item["duration"] >= start
         ]
 
-        combined_text = " ".join(text_parts).strip()
+        text = " ".join(item["text"] for item in selected).strip()
 
-        if len(combined_text) >= 40:
-            score = score_text(combined_text)
+        if text:
+            score = score_text(text)
 
             candidates.append({
                 "start": round(start, 2),
-                "end": round(end, 2),
-                "duration": round(end - start, 2),
-                "title": combined_text[:90],
-                "transcript": combined_text,
-                "score": round(score, 2)
+                "end": round(min(end, total_time), 2),
+                "duration": round(min(duration, total_time - start), 2),
+                "title": "Melhor momento" if score else "Trecho selecionado",
+                "transcript": text,
+                "score": score
             })
 
         start += step
 
-    candidates.sort(
-        key=lambda item: item["score"],
-        reverse=True
-    )
+    candidates.sort(key=lambda item: item["score"], reverse=True)
 
-    selected = []
+    chosen = []
 
     for candidate in candidates:
         overlaps = any(
             candidate["start"] < item["end"]
             and candidate["end"] > item["start"]
-            for item in selected
+            for item in chosen
         )
 
         if not overlaps:
-            selected.append(candidate)
+            chosen.append(candidate)
 
-        if len(selected) >= quantity:
+        if len(chosen) >= quantity:
             break
 
-    selected.sort(key=lambda item: item["start"])
-
-    return selected
-
-
-def fetch_transcript(video_id):
-    api = YouTubeTranscriptApi()
-
-    transcript_list = api.list(video_id)
-
-    available = list(transcript_list)
-
-    if not available:
-        raise ValueError("Nenhuma legenda disponível.")
-
-    preferred = ["pt", "pt-BR", "en", "es"]
-
-    chosen = next(
-        (
-            item for language in preferred
-            for item in available
-            if item.language_code.lower() == language.lower()
-        ),
-        available[0]
-    )
-
-    fetched = chosen.fetch()
-
-    snippets = [
-        {
-            "text": item.text,
-            "start": item.start,
-            "duration": item.duration
-        }
-        for item in fetched
-    ]
-
-    return snippets, chosen.language, chosen.is_generated
-
-
-@app.get("/")
-def home():
-    return {
-        "status": "online",
-        "name": "CLIPSTUDIO",
-        "message": "Servidor funcionando!"
-    }
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok"}
+    return chosen
 
 
 @app.post("/analyze")
 def analyze(data: AnalyzeRequest):
-    video_id = get_video_id(data.url)
-
-    if not video_id:
-        return {
-            "success": False,
-            "status": "invalid_url",
-            "message": "Envie um link válido do YouTube."
-        }
-
-    try:
-        if data.transcript:
-            snippets = [
-                {
-                    "text": line,
-                    "start": index * 5,
-                    "duration": 5
-                }
-                for index, line in enumerate(
-                    data.transcript.splitlines()
-                )
-                if line.strip()
-            ]
-
-            language = "manual"
-            generated = False
-
-        else:
-            snippets, language, generated = fetch_transcript(
-                video_id
-            )
-
-    except Exception as error:
+    if not data.transcript:
         return {
             "success": False,
             "status": "transcript_unavailable",
             "message": (
-                "Não foi possível obter as legendas deste vídeo. "
-                "Ele pode não ter legendas acessíveis ou o YouTube "
-                "pode ter bloqueado a solicitação."
-            ),
-            "video_id": video_id,
-            "error_type": type(error).__name__
+                "A análise por transcrição ainda não está disponível "
+                "nesta versão. Envie um arquivo para o novo fluxo de processamento."
+            )
         }
+
+    lines = [
+        line.strip()
+        for line in data.transcript.splitlines()
+        if line.strip()
+    ]
+
+    snippets = [
+        {
+            "text": line,
+            "start": index * 5,
+            "duration": 5
+        }
+        for index, line in enumerate(lines)
+    ]
 
     clips = find_moments(
         snippets,
@@ -247,295 +391,32 @@ def analyze(data: AnalyzeRequest):
         data.quantity
     )
 
-    if not clips:
-        return {
-            "success": False,
-            "status": "no_moments_found",
-            "message": "Não encontramos trechos suficientes para sugerir cortes.",
-            "video_id": video_id,
-            "language": language
-        }
-
     return {
         "success": True,
-        "status": "analysis_completed",
-        "message": "Possíveis melhores momentos identificados.",
-        "video_id": video_id,
-        "language": language,
-        "automatic_captions": generated,
+        "status": "analysis_completed" if clips else "no_moments_found",
         "clips": clips,
-        "note": (
-            "Os momentos foram classificados por regras de texto. "
-            "Os vídeos ainda não foram cortados ou renderizados."
-        )
+        "note": "Os vídeos ainda não são renderizados nesta etapa."
     }
-import re
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-from youtube_transcript_api import YouTubeTranscriptApi
-
-app = FastAPI(
-    title="CLIPSTUDIO API",
-    description="Busca de legendas e identificação de possíveis melhores momentos.",
-    version="1.2.0"
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 
-class AnalyzeRequest(BaseModel):
-    url: str
-    transcript: str | None = None
-    duration: int = Field(default=30, ge=15, le=180)
-    quantity: int = Field(default=3, ge=1, le=20)
-    format: str = "9:16"
-    subtitleStyle: str = "dynamic"
-    template: str = "general"
-
-
-def get_video_id(url):
-    patterns = [
-        r"(?:youtube\.com/watch\?v=)([a-zA-Z0-9_-]{11})",
-        r"(?:youtu\.be/)([a-zA-Z0-9_-]{11})",
-        r"(?:youtube\.com/shorts/)([a-zA-Z0-9_-]{11})",
-        r"(?:youtube\.com/embed/)([a-zA-Z0-9_-]{11})",
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1)
-
-    return None
-
-
-KEYWORDS = [
-    "incrível", "impressionante", "surpreendente",
-    "não acredito", "meu deus", "engraçado",
-    "absurdo", "finalmente", "segredo", "descobri",
-    "melhor", "pior", "vitória", "erro", "surpresa",
-    "nunca", "primeira vez", "consegui", "impossível",
-    "caramba", "sério", "olha isso", "de repente",
-    "amazing", "unbelievable", "crazy", "secret",
-    "never", "finally", "incredible", "wow",
-    "what", "really", "surprise"
-]
-
-
-def score_text(text):
-    lower = text.lower()
-    score = 0
-
-    for keyword in KEYWORDS:
-        if keyword in lower:
-            score += 2
-
-    score += text.count("!") * 1.5
-    score += text.count("?")
-
-    words = text.split()
-
-    if len(words) > 20:
-        score += 1
-
-    if text.isupper() and len(text) > 10:
-        score += 1
-
-    return score
-
-
-def find_moments(snippets, duration, quantity):
-    if not snippets:
-        return []
-
-    total_time = max(
-        item["start"] + item["duration"]
-        for item in snippets
-    )
-
-    step = max(10, duration // 2)
-    candidates = []
-
-    start = 0
-
-    while start < total_time:
-        end = min(start + duration, total_time)
-
-        text_parts = [
-            item["text"]
-            for item in snippets
-            if item["start"] < end
-            and item["start"] + item["duration"] > start
-        ]
-
-        combined_text = " ".join(text_parts).strip()
-
-        if len(combined_text) >= 40:
-            score = score_text(combined_text)
-
-            candidates.append({
-                "start": round(start, 2),
-                "end": round(end, 2),
-                "duration": round(end - start, 2),
-                "title": combined_text[:90],
-                "transcript": combined_text,
-                "score": round(score, 2)
-            })
-
-        start += step
-
-    candidates.sort(
-        key=lambda item: item["score"],
-        reverse=True
-    )
-
-    selected = []
-
-    for candidate in candidates:
-        overlaps = any(
-            candidate["start"] < item["end"]
-            and candidate["end"] > item["start"]
-            for item in selected
-        )
-
-        if not overlaps:
-            selected.append(candidate)
-
-        if len(selected) >= quantity:
-            break
-
-    selected.sort(key=lambda item: item["start"])
-
-    return selected
-
-
-def fetch_transcript(video_id):
-    api = YouTubeTranscriptApi()
-
-    transcript_list = api.list(video_id)
-
-    available = list(transcript_list)
-
-    if not available:
-        raise ValueError("Nenhuma legenda disponível.")
-
-    preferred = ["pt", "pt-BR", "en", "es"]
-
-    chosen = next(
-        (
-            item for language in preferred
-            for item in available
-            if item.language_code.lower() == language.lower()
-        ),
-        available[0]
-    )
-
-    fetched = chosen.fetch()
-
-    snippets = [
-        {
-            "text": item.text,
-            "start": item.start,
-            "duration": item.duration
-        }
-        for item in fetched
-    ]
-
-    return snippets, chosen.language, chosen.is_generated
-
+# --------------------------------------------------
+# STATUS
+# --------------------------------------------------
 
 @app.get("/")
 def home():
     return {
         "status": "online",
         "name": "CLIPSTUDIO",
+        "version": "2.0.0",
+        "storage": "Backblaze B2",
         "message": "Servidor funcionando!"
     }
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
-
-
-@app.post("/analyze")
-def analyze(data: AnalyzeRequest):
-    video_id = get_video_id(data.url)
-
-    if not video_id:
-        return {
-            "success": False,
-            "status": "invalid_url",
-            "message": "Envie um link válido do YouTube."
-        }
-
-    try:
-        if data.transcript:
-            snippets = [
-                {
-                    "text": line,
-                    "start": index * 5,
-                    "duration": 5
-                }
-                for index, line in enumerate(
-                    data.transcript.splitlines()
-                )
-                if line.strip()
-            ]
-
-            language = "manual"
-            generated = False
-
-        else:
-            snippets, language, generated = fetch_transcript(
-                video_id
-            )
-
-    except Exception as error:
-        return {
-            "success": False,
-            "status": "transcript_unavailable",
-            "message": (
-                "Não foi possível obter as legendas deste vídeo. "
-                "Ele pode não ter legendas acessíveis ou o YouTube "
-                "pode ter bloqueado a solicitação."
-            ),
-            "video_id": video_id,
-            "error_type": type(error).__name__
-        }
-
-    clips = find_moments(
-        snippets,
-        data.duration,
-        data.quantity
-    )
-
-    if not clips:
-        return {
-            "success": False,
-            "status": "no_moments_found",
-            "message": "Não encontramos trechos suficientes para sugerir cortes.",
-            "video_id": video_id,
-            "language": language
-        }
-
     return {
-        "success": True,
-        "status": "analysis_completed",
-        "message": "Possíveis melhores momentos identificados.",
-        "video_id": video_id,
-        "language": language,
-        "automatic_captions": generated,
-        "clips": clips,
-        "note": (
-            "Os momentos foram classificados por regras de texto. "
-            "Os vídeos ainda não foram cortados ou renderizados."
-        )
+        "status": "healthy",
+        "storage_configured": True
     }
