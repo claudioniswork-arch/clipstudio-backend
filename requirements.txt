@@ -3,3 +3,4 @@ fastapi
 uvicorn[standard]
 python-multipart
 youtube-transcript-api==1.2.6
+boto3
