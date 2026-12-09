@@ -13,25 +13,57 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 
-# --------------------------------------------------
-# CONFIGURAÇÃO
-# --------------------------------------------------
+# ==========================================
+# BACKBLAZE B2 CONFIGURATION
+# ==========================================
 
-B2_KEY_ID = os.getenv("B2_KEY_ID")
-B2_APPLICATION_KEY = os.getenv("B2_APPLICATION_KEY")
-B2_BUCKET_NAME = os.getenv("B2_BUCKET_NAME")
-B2_ENDPOINT = os.getenv("B2_ENDPOINT")
+B2_KEY_ID = os.getenv("B2_KEY_ID", "").strip()
+B2_APPLICATION_KEY = os.getenv("B2_APPLICATION_KEY", "").strip()
+B2_BUCKET_NAME = os.getenv("B2_BUCKET_NAME", "").strip()
+B2_ENDPOINT_RAW = os.getenv("B2_ENDPOINT", "").strip()
 
-if not all([B2_KEY_ID, B2_APPLICATION_KEY, B2_BUCKET_NAME, B2_ENDPOINT]):
-    raise RuntimeError("Variáveis do Backblaze B2 não configuradas.")
+if not all([
+    B2_KEY_ID,
+    B2_APPLICATION_KEY,
+    B2_BUCKET_NAME,
+    B2_ENDPOINT_RAW
+]):
+    raise RuntimeError(
+        "Variáveis do Backblaze B2 não configuradas no Render."
+    )
 
-endpoint_host = urlparse(B2_ENDPOINT).hostname or ""
-region_match = re.search(r"s3[.-]([a-z0-9-]+)\.backblazeb2\.com", endpoint_host)
+# Accept endpoint with or without https://
+if "://" not in B2_ENDPOINT_RAW:
+    B2_ENDPOINT_RAW = "https://" + B2_ENDPOINT_RAW
 
-if not region_match:
-    raise RuntimeError("B2_ENDPOINT inválido. Confira o endpoint S3 do bucket.")
+parsed_endpoint = urlparse(B2_ENDPOINT_RAW)
+endpoint_host = (parsed_endpoint.hostname or "").lower().strip()
 
-B2_REGION = region_match.group(1)
+# Extract region without relying on the previous regex
+if endpoint_host.startswith("s3.") and endpoint_host.endswith(
+    ".backblazeb2.com"
+):
+    B2_REGION = endpoint_host[3:].replace(
+        ".backblazeb2.com", ""
+    )
+
+elif endpoint_host.startswith("s3-") and endpoint_host.endswith(
+    ".backblazeb2.com"
+):
+    B2_REGION = endpoint_host[3:].replace(
+        ".backblazeb2.com", ""
+    )
+
+else:
+    raise RuntimeError(
+        "Endpoint B2 não reconhecido. Host recebido: "
+        + repr(endpoint_host)
+    )
+
+if not B2_REGION:
+    raise RuntimeError("Não foi possível identificar a região do B2.")
+
+B2_ENDPOINT = f"https://{endpoint_host}"
 
 s3 = boto3.client(
     "s3",
@@ -48,9 +80,14 @@ s3 = boto3.client(
     )
 )
 
+
+# ==========================================
+# FASTAPI
+# ==========================================
+
 app = FastAPI(
     title="CLIPSTUDIO API",
-    version="2.0.0"
+    version="2.1.0"
 )
 
 app.add_middleware(
@@ -63,9 +100,9 @@ app.add_middleware(
 )
 
 
-# --------------------------------------------------
-# MODELOS
-# --------------------------------------------------
+# ==========================================
+# UPLOAD MODELS
+# ==========================================
 
 class CreateUploadRequest(BaseModel):
     filename: str = Field(min_length=1, max_length=255)
@@ -95,23 +132,30 @@ class CancelUploadRequest(BaseModel):
     upload_id: str
 
 
-# --------------------------------------------------
-# UPLOAD MULTIPART
-# --------------------------------------------------
-
-PART_SIZE = 100 * 1024 * 1024  # 100 MB
-MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024  # 100 GB
+PART_SIZE = 100 * 1024 * 1024
+MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024
 
 
 def validate_key(key: str):
     if not key.startswith("videos/") or ".." in key:
-        raise HTTPException(400, "Chave de arquivo inválida.")
+        raise HTTPException(
+            status_code=400,
+            detail="Chave de arquivo inválida."
+        )
 
+
+# ==========================================
+# CREATE MULTIPART UPLOAD
+# ==========================================
 
 @app.post("/uploads/create")
 def create_upload(data: CreateUploadRequest):
+
     if data.file_size > MAX_FILE_SIZE:
-        raise HTTPException(413, "Arquivo maior que o limite de 100 GB.")
+        raise HTTPException(
+            status_code=413,
+            detail="Arquivo maior que o limite de 100 GB."
+        )
 
     safe_name = re.sub(
         r"[^a-zA-Z0-9._-]",
@@ -128,7 +172,9 @@ def create_upload(data: CreateUploadRequest):
             ContentType=data.content_type
         )
 
-        total_parts = (data.file_size + PART_SIZE - 1) // PART_SIZE
+        total_parts = (
+            data.file_size + PART_SIZE - 1
+        ) // PART_SIZE
 
         return {
             "success": True,
@@ -140,14 +186,23 @@ def create_upload(data: CreateUploadRequest):
         }
 
     except ClientError as error:
+        code = error.response.get(
+            "Error", {}
+        ).get("Code", "B2 error")
+
         raise HTTPException(
-            502,
-            f"Não foi possível iniciar o upload: {error.response.get('Error', {}).get('Code', 'B2 error')}"
+            status_code=502,
+            detail=f"Não foi possível iniciar o upload: {code}"
         )
 
 
+# ==========================================
+# GENERATE PART URL
+# ==========================================
+
 @app.post("/uploads/part-url")
 def create_part_url(data: PartUrlRequest):
+
     validate_key(data.key)
 
     try:
@@ -170,15 +225,26 @@ def create_part_url(data: PartUrlRequest):
         }
 
     except ClientError:
-        raise HTTPException(502, "Não foi possível gerar o link da parte.")
+        raise HTTPException(
+            status_code=502,
+            detail="Não foi possível gerar o link da parte."
+        )
 
+
+# ==========================================
+# COMPLETE UPLOAD
+# ==========================================
 
 @app.post("/uploads/complete")
 def complete_upload(data: CompleteUploadRequest):
+
     validate_key(data.key)
 
     if not data.parts:
-        raise HTTPException(400, "Nenhuma parte foi enviada.")
+        raise HTTPException(
+            status_code=400,
+            detail="Nenhuma parte foi enviada."
+        )
 
     parts = [
         {
@@ -191,10 +257,16 @@ def complete_upload(data: CompleteUploadRequest):
     parts.sort(key=lambda item: item["PartNumber"])
 
     expected = list(range(1, len(parts) + 1))
-    received = [part["PartNumber"] for part in parts]
+
+    received = [
+        part["PartNumber"] for part in parts
+    ]
 
     if received != expected:
-        raise HTTPException(400, "A lista de partes está incompleta ou fora de ordem.")
+        raise HTTPException(
+            status_code=400,
+            detail="A lista de partes está incompleta ou fora de ordem."
+        )
 
     try:
         result = s3.complete_multipart_upload(
@@ -212,14 +284,23 @@ def complete_upload(data: CompleteUploadRequest):
         }
 
     except ClientError as error:
+        code = error.response.get(
+            "Error", {}
+        ).get("Code", "B2 error")
+
         raise HTTPException(
-            502,
-            f"Não foi possível finalizar o upload: {error.response.get('Error', {}).get('Code', 'B2 error')}"
+            status_code=502,
+            detail=f"Não foi possível finalizar o upload: {code}"
         )
 
 
+# ==========================================
+# CANCEL UPLOAD
+# ==========================================
+
 @app.post("/uploads/cancel")
 def cancel_upload(data: CancelUploadRequest):
+
     validate_key(data.key)
 
     try:
@@ -235,11 +316,19 @@ def cancel_upload(data: CancelUploadRequest):
         }
 
     except ClientError:
-        raise HTTPException(502, "Não foi possível cancelar o upload.")
+        raise HTTPException(
+            status_code=502,
+            detail="Não foi possível cancelar o upload."
+        )
 
+
+# ==========================================
+# CHECK UPLOAD STATUS
+# ==========================================
 
 @app.get("/uploads/status")
 def upload_status(key: str):
+
     validate_key(key)
 
     try:
@@ -256,19 +345,23 @@ def upload_status(key: str):
         }
 
     except ClientError:
-        raise HTTPException(404, "Vídeo não encontrado.")
+        raise HTTPException(
+            status_code=404,
+            detail="Vídeo não encontrado."
+        )
 
 
-# --------------------------------------------------
-# ANÁLISE DE TRANSCRIÇÃO (VERSÃO ATUAL)
-# --------------------------------------------------
+# ==========================================
+# CLIP ANALYSIS
+# ==========================================
 
 KEYWORDS = [
-    "kkkk", "haha", "risada", "engraçado", "incrível",
-    "absurdo", "nossa", "caramba", "meu deus",
-    "não acredito", "impossível", "surpresa", "melhor",
-    "pior", "atenção", "cuidado", "olha isso",
-    "wow", "omg", "amazing", "funny", "unbelievable"
+    "kkkk", "haha", "risada", "engraçado",
+    "incrível", "absurdo", "nossa", "caramba",
+    "meu deus", "não acredito", "impossível",
+    "surpresa", "melhor", "pior", "atenção",
+    "cuidado", "olha isso", "wow", "omg",
+    "amazing", "funny", "unbelievable"
 ]
 
 
@@ -282,38 +375,31 @@ class AnalyzeRequest(BaseModel):
     template: str = "default"
 
 
-def get_video_id(url: str):
-    patterns = [
-        r"(?:youtube\.com/watch\?v=)([a-zA-Z0-9_-]{11})",
-        r"(?:youtu\.be/)([a-zA-Z0-9_-]{11})",
-        r"(?:youtube\.com/shorts/)([a-zA-Z0-9_-]{11})",
-        r"(?:youtube\.com/embed/)([a-zA-Z0-9_-]{11})"
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1)
-
-    return None
-
-
 def score_text(text: str):
     lower = text.lower()
-    return sum(1 for word in KEYWORDS if word in lower)
+
+    return sum(
+        1 for word in KEYWORDS if word in lower
+    )
 
 
 def find_moments(snippets, duration, quantity):
+
     if not snippets:
         return []
 
     candidates = []
     step = max(5, duration // 2)
 
-    total_time = snippets[-1]["start"] + snippets[-1]["duration"]
+    total_time = (
+        snippets[-1]["start"] +
+        snippets[-1]["duration"]
+    )
+
     start = 0
 
     while start < total_time:
+
         end = start + duration
 
         selected = [
@@ -322,27 +408,39 @@ def find_moments(snippets, duration, quantity):
             and item["start"] + item["duration"] >= start
         ]
 
-        text = " ".join(item["text"] for item in selected).strip()
+        text = " ".join(
+            item["text"] for item in selected
+        ).strip()
 
         if text:
+
             score = score_text(text)
 
             candidates.append({
                 "start": round(start, 2),
                 "end": round(min(end, total_time), 2),
-                "duration": round(min(duration, total_time - start), 2),
-                "title": "Melhor momento" if score else "Trecho selecionado",
+                "duration": round(
+                    min(duration, total_time - start), 2
+                ),
+                "title": (
+                    "Melhor momento"
+                    if score else "Trecho selecionado"
+                ),
                 "transcript": text,
                 "score": score
             })
 
         start += step
 
-    candidates.sort(key=lambda item: item["score"], reverse=True)
+    candidates.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
 
     chosen = []
 
     for candidate in candidates:
+
         overlaps = any(
             candidate["start"] < item["end"]
             and candidate["end"] > item["start"]
@@ -360,13 +458,15 @@ def find_moments(snippets, duration, quantity):
 
 @app.post("/analyze")
 def analyze(data: AnalyzeRequest):
+
     if not data.transcript:
         return {
             "success": False,
             "status": "transcript_unavailable",
             "message": (
-                "A análise por transcrição ainda não está disponível "
-                "nesta versão. Envie um arquivo para o novo fluxo de processamento."
+                "A análise por transcrição ainda não está "
+                "disponível nesta versão. Envie um arquivo "
+                "para o novo fluxo de processamento."
             )
         }
 
@@ -393,30 +493,37 @@ def analyze(data: AnalyzeRequest):
 
     return {
         "success": True,
-        "status": "analysis_completed" if clips else "no_moments_found",
+        "status": (
+            "analysis_completed"
+            if clips else "no_moments_found"
+        ),
         "clips": clips,
         "note": "Os vídeos ainda não são renderizados nesta etapa."
     }
 
 
-# --------------------------------------------------
-# STATUS
-# --------------------------------------------------
+# ==========================================
+# HOME
+# ==========================================
 
 @app.get("/")
 def home():
+
     return {
         "status": "online",
         "name": "CLIPSTUDIO",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "storage": "Backblaze B2",
+        "region": B2_REGION,
         "message": "Servidor funcionando!"
     }
 
 
 @app.get("/health")
 def health():
+
     return {
         "status": "healthy",
-        "storage_configured": True
+        "storage_configured": True,
+        "region": B2_REGION
     }
