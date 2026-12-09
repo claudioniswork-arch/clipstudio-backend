@@ -1,93 +1,33 @@
 
 import os
-import re
 import uuid
-from urllib.parse import urlparse
+import shutil
+import subprocess
+import time
+import math
+import array
+from pathlib import Path
+from threading import Lock
 
-import boto3
-from botocore.config import Config
-from botocore.exceptions import ClientError
-
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.responses import FileResponse
 
+APP_VERSION = "3.0.0"
 
-# ==========================================
-# BACKBLAZE B2 CONFIGURATION
-# ==========================================
+BASE_DIR = Path("/tmp/clipstudio")
+BASE_DIR.mkdir(parents=True, exist_ok=True)
 
-B2_KEY_ID = os.getenv("B2_KEY_ID", "").strip()
-B2_APPLICATION_KEY = os.getenv("B2_APPLICATION_KEY", "").strip()
-B2_BUCKET_NAME = os.getenv("B2_BUCKET_NAME", "").strip()
-B2_ENDPOINT_RAW = os.getenv("B2_ENDPOINT", "").strip()
+MAX_FILE_SIZE = 180 * 1024 * 1024
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
-if not all([
-    B2_KEY_ID,
-    B2_APPLICATION_KEY,
-    B2_BUCKET_NAME,
-    B2_ENDPOINT_RAW
-]):
-    raise RuntimeError(
-        "Variáveis do Backblaze B2 não configuradas no Render."
-    )
-
-# Accept endpoint with or without https://
-if "://" not in B2_ENDPOINT_RAW:
-    B2_ENDPOINT_RAW = "https://" + B2_ENDPOINT_RAW
-
-parsed_endpoint = urlparse(B2_ENDPOINT_RAW)
-endpoint_host = (parsed_endpoint.hostname or "").lower().strip()
-
-# Extract region without relying on the previous regex
-if endpoint_host.startswith("s3.") and endpoint_host.endswith(
-    ".backblazeb2.com"
-):
-    B2_REGION = endpoint_host[3:].replace(
-        ".backblazeb2.com", ""
-    )
-
-elif endpoint_host.startswith("s3-") and endpoint_host.endswith(
-    ".backblazeb2.com"
-):
-    B2_REGION = endpoint_host[3:].replace(
-        ".backblazeb2.com", ""
-    )
-
-else:
-    raise RuntimeError(
-        "Endpoint B2 não reconhecido. Host recebido: "
-        + repr(endpoint_host)
-    )
-
-if not B2_REGION:
-    raise RuntimeError("Não foi possível identificar a região do B2.")
-
-B2_ENDPOINT = f"https://{endpoint_host}"
-
-s3 = boto3.client(
-    "s3",
-    endpoint_url=B2_ENDPOINT,
-    region_name=B2_REGION,
-    aws_access_key_id=B2_KEY_ID,
-    aws_secret_access_key=B2_APPLICATION_KEY,
-    config=Config(
-        signature_version="s3v4",
-        s3={"addressing_style": "path"},
-        connect_timeout=20,
-        read_timeout=60,
-        retries={"max_attempts": 3}
-    )
-)
-
-
-# ==========================================
-# FASTAPI
-# ==========================================
+jobs = {}
+jobs_lock = Lock()
 
 app = FastAPI(
     title="CLIPSTUDIO API",
-    version="2.1.0"
+    description="Processamento automático de vídeos.",
+    version=APP_VERSION
 )
 
 app.add_middleware(
@@ -96,434 +36,424 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["ETag"]
 )
 
 
-# ==========================================
-# UPLOAD MODELS
-# ==========================================
-
-class CreateUploadRequest(BaseModel):
-    filename: str = Field(min_length=1, max_length=255)
-    content_type: str = "video/mp4"
-    file_size: int = Field(gt=0)
+def update_job(job_id, **values):
+    with jobs_lock:
+        if job_id in jobs:
+            jobs[job_id].update(values)
 
 
-class PartUrlRequest(BaseModel):
-    key: str
-    upload_id: str
-    part_number: int = Field(ge=1, le=10000)
-
-
-class CompletedPart(BaseModel):
-    PartNumber: int
-    ETag: str
-
-
-class CompleteUploadRequest(BaseModel):
-    key: str
-    upload_id: str
-    parts: list[CompletedPart]
-
-
-class CancelUploadRequest(BaseModel):
-    key: str
-    upload_id: str
-
-
-PART_SIZE = 100 * 1024 * 1024
-MAX_FILE_SIZE = 100 * 1024 * 1024 * 1024
-
-
-def validate_key(key: str):
-    if not key.startswith("videos/") or ".." in key:
-        raise HTTPException(
-            status_code=400,
-            detail="Chave de arquivo inválida."
-        )
-
-
-# ==========================================
-# CREATE MULTIPART UPLOAD
-# ==========================================
-
-@app.post("/uploads/create")
-def create_upload(data: CreateUploadRequest):
-
-    if data.file_size > MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=413,
-            detail="Arquivo maior que o limite de 100 GB."
-        )
-
-    safe_name = re.sub(
-        r"[^a-zA-Z0-9._-]",
-        "_",
-        data.filename
+def get_duration(video_path):
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(video_path)
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60
     )
 
-    key = f"videos/{uuid.uuid4().hex}_{safe_name}"
+    if result.returncode != 0:
+        raise RuntimeError("Não foi possível identificar a duração do vídeo.")
 
-    try:
-        result = s3.create_multipart_upload(
-            Bucket=B2_BUCKET_NAME,
-            Key=key,
-            ContentType=data.content_type
-        )
-
-        total_parts = (
-            data.file_size + PART_SIZE - 1
-        ) // PART_SIZE
-
-        return {
-            "success": True,
-            "key": key,
-            "upload_id": result["UploadId"],
-            "part_size": PART_SIZE,
-            "total_parts": total_parts,
-            "message": "Upload iniciado."
-        }
-
-    except ClientError as error:
-        code = error.response.get(
-            "Error", {}
-        ).get("Code", "B2 error")
-
-        raise HTTPException(
-            status_code=502,
-            detail=f"Não foi possível iniciar o upload: {code}"
-        )
+    return float(result.stdout.strip())
 
 
-# ==========================================
-# GENERATE PART URL
-# ==========================================
+def analyze_audio(video_path, job_dir, duration, quantity):
+    audio_path = job_dir / "audio.raw"
 
-@app.post("/uploads/part-url")
-def create_part_url(data: PartUrlRequest):
-
-    validate_key(data.key)
-
-    try:
-        url = s3.generate_presigned_url(
-            "upload_part",
-            Params={
-                "Bucket": B2_BUCKET_NAME,
-                "Key": data.key,
-                "UploadId": data.upload_id,
-                "PartNumber": data.part_number
-            },
-            ExpiresIn=3600,
-            HttpMethod="PUT"
-        )
-
-        return {
-            "success": True,
-            "url": url,
-            "part_number": data.part_number
-        }
-
-    except ClientError:
-        raise HTTPException(
-            status_code=502,
-            detail="Não foi possível gerar o link da parte."
-        )
-
-
-# ==========================================
-# COMPLETE UPLOAD
-# ==========================================
-
-@app.post("/uploads/complete")
-def complete_upload(data: CompleteUploadRequest):
-
-    validate_key(data.key)
-
-    if not data.parts:
-        raise HTTPException(
-            status_code=400,
-            detail="Nenhuma parte foi enviada."
-        )
-
-    parts = [
-        {
-            "PartNumber": part.PartNumber,
-            "ETag": part.ETag
-        }
-        for part in data.parts
-    ]
-
-    parts.sort(key=lambda item: item["PartNumber"])
-
-    expected = list(range(1, len(parts) + 1))
-
-    received = [
-        part["PartNumber"] for part in parts
-    ]
-
-    if received != expected:
-        raise HTTPException(
-            status_code=400,
-            detail="A lista de partes está incompleta ou fora de ordem."
-        )
-
-    try:
-        result = s3.complete_multipart_upload(
-            Bucket=B2_BUCKET_NAME,
-            Key=data.key,
-            UploadId=data.upload_id,
-            MultipartUpload={"Parts": parts}
-        )
-
-        return {
-            "success": True,
-            "key": data.key,
-            "etag": result.get("ETag"),
-            "message": "Vídeo armazenado com sucesso."
-        }
-
-    except ClientError as error:
-        code = error.response.get(
-            "Error", {}
-        ).get("Code", "B2 error")
-
-        raise HTTPException(
-            status_code=502,
-            detail=f"Não foi possível finalizar o upload: {code}"
-        )
-
-
-# ==========================================
-# CANCEL UPLOAD
-# ==========================================
-
-@app.post("/uploads/cancel")
-def cancel_upload(data: CancelUploadRequest):
-
-    validate_key(data.key)
-
-    try:
-        s3.abort_multipart_upload(
-            Bucket=B2_BUCKET_NAME,
-            Key=data.key,
-            UploadId=data.upload_id
-        )
-
-        return {
-            "success": True,
-            "message": "Upload cancelado."
-        }
-
-    except ClientError:
-        raise HTTPException(
-            status_code=502,
-            detail="Não foi possível cancelar o upload."
-        )
-
-
-# ==========================================
-# CHECK UPLOAD STATUS
-# ==========================================
-
-@app.get("/uploads/status")
-def upload_status(key: str):
-
-    validate_key(key)
-
-    try:
-        result = s3.head_object(
-            Bucket=B2_BUCKET_NAME,
-            Key=key
-        )
-
-        return {
-            "success": True,
-            "key": key,
-            "size": result.get("ContentLength", 0),
-            "content_type": result.get("ContentType")
-        }
-
-    except ClientError:
-        raise HTTPException(
-            status_code=404,
-            detail="Vídeo não encontrado."
-        )
-
-
-# ==========================================
-# CLIP ANALYSIS
-# ==========================================
-
-KEYWORDS = [
-    "kkkk", "haha", "risada", "engraçado",
-    "incrível", "absurdo", "nossa", "caramba",
-    "meu deus", "não acredito", "impossível",
-    "surpresa", "melhor", "pior", "atenção",
-    "cuidado", "olha isso", "wow", "omg",
-    "amazing", "funny", "unbelievable"
-]
-
-
-class AnalyzeRequest(BaseModel):
-    url: str = ""
-    transcript: str | None = None
-    duration: int = Field(default=30, ge=15, le=180)
-    quantity: int = Field(default=3, ge=1, le=20)
-    format: str = "9:16"
-    subtitleStyle: str = "dynamic"
-    template: str = "default"
-
-
-def score_text(text: str):
-    lower = text.lower()
-
-    return sum(
-        1 for word in KEYWORDS if word in lower
+    update_job(
+        job_id=job_dir.name,
+        progress=12,
+        message="Analisando o áudio do vídeo..."
     )
 
-
-def find_moments(snippets, duration, quantity):
-
-    if not snippets:
-        return []
-
-    candidates = []
-    step = max(5, duration // 2)
-
-    total_time = (
-        snippets[-1]["start"] +
-        snippets[-1]["duration"]
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i", str(video_path),
+            "-vn",
+            "-ac", "1",
+            "-ar", "4000",
+            "-f", "s16le",
+            "-acodec", "pcm_s16le",
+            str(audio_path)
+        ],
+        capture_output=True,
+        text=True,
+        timeout=1800
     )
 
-    start = 0
+    if result.returncode != 0 or not audio_path.exists():
+        raise RuntimeError(
+            "Não foi possível extrair o áudio. Verifique se o vídeo possui áudio."
+        )
 
-    while start < total_time:
+    raw = audio_path.read_bytes()
+    audio_path.unlink(missing_ok=True)
 
-        end = start + duration
+    samples = array.array("h")
+    samples.frombytes(raw)
 
-        selected = [
-            item for item in snippets
-            if item["start"] < end
-            and item["start"] + item["duration"] >= start
-        ]
+    if not samples:
+        raise RuntimeError("O vídeo não possui áudio analisável.")
 
-        text = " ".join(
-            item["text"] for item in selected
-        ).strip()
+    sample_rate = 4000
+    window = sample_rate
+    scores = []
 
-        if text:
+    for start in range(0, len(samples), window):
+        chunk = samples[start:start + window]
 
-            score = score_text(text)
+        if not chunk:
+            continue
 
-            candidates.append({
-                "start": round(start, 2),
-                "end": round(min(end, total_time), 2),
-                "duration": round(
-                    min(duration, total_time - start), 2
-                ),
-                "title": (
-                    "Melhor momento"
-                    if score else "Trecho selecionado"
-                ),
-                "transcript": text,
-                "score": score
-            })
+        energy = sum(value * value for value in chunk) / len(chunk)
+        scores.append(math.sqrt(energy))
 
-        start += step
+    if not scores:
+        raise RuntimeError("Não foi possível analisar o áudio.")
 
-    candidates.sort(
-        key=lambda item: item["score"],
+    # Média móvel de cinco segundos para evitar picos isolados.
+    smoothed = []
+
+    for index in range(len(scores)):
+        left = max(0, index - 2)
+        right = min(len(scores), index + 3)
+        smoothed.append(sum(scores[left:right]) / (right - left))
+
+    clip_duration = min(max(10, duration), max(10, get_duration(video_path)))
+
+    candidates = sorted(
+        range(len(smoothed)),
+        key=lambda index: smoothed[index],
         reverse=True
     )
 
-    chosen = []
+    selected = []
+    minimum_gap = max(clip_duration * 0.8, 15)
 
-    for candidate in candidates:
+    for index in candidates:
+        center = index + 0.5
 
-        overlaps = any(
-            candidate["start"] < item["end"]
-            and candidate["end"] > item["start"]
-            for item in chosen
-        )
+        if center >= get_duration(video_path):
+            continue
 
-        if not overlaps:
-            chosen.append(candidate)
+        if all(abs(center - item) >= minimum_gap for item in selected):
+            selected.append(center)
 
-        if len(chosen) >= quantity:
+        if len(selected) >= quantity:
             break
 
-    return chosen
+    if not selected:
+        selected = [
+            min(get_duration(video_path) / 2, 10)
+        ]
+
+    # Preenche posições restantes com momentos distribuídos pelo vídeo.
+    total_duration = get_duration(video_path)
+
+    while len(selected) < quantity:
+        candidate = (
+            total_duration * (len(selected) + 1) / (quantity + 1)
+        )
+
+        if all(abs(candidate - item) >= minimum_gap for item in selected):
+            selected.append(candidate)
+        else:
+            break
+
+    return sorted(selected), total_duration
 
 
-@app.post("/analyze")
-def analyze(data: AnalyzeRequest):
+def make_filter(video_format):
+    if video_format == "9:16":
+        return (
+            "scale=720:1280:force_original_aspect_ratio=increase,"
+            "crop=720:1280"
+        )
 
-    if not data.transcript:
-        return {
-            "success": False,
-            "status": "transcript_unavailable",
-            "message": (
-                "A análise por transcrição ainda não está "
-                "disponível nesta versão. Envie um arquivo "
-                "para o novo fluxo de processamento."
-            )
-        }
+    if video_format == "1:1":
+        return (
+            "scale=720:720:force_original_aspect_ratio=increase,"
+            "crop=720:720"
+        )
 
-    lines = [
-        line.strip()
-        for line in data.transcript.splitlines()
-        if line.strip()
-    ]
-
-    snippets = [
-        {
-            "text": line,
-            "start": index * 5,
-            "duration": 5
-        }
-        for index, line in enumerate(lines)
-    ]
-
-    clips = find_moments(
-        snippets,
-        data.duration,
-        data.quantity
+    return (
+        "scale=1280:720:force_original_aspect_ratio=decrease,"
+        "pad=1280:720:(ow-iw)/2:(oh-ih)/2"
     )
 
-    return {
-        "success": True,
-        "status": (
-            "analysis_completed"
-            if clips else "no_moments_found"
-        ),
-        "clips": clips,
-        "note": "Os vídeos ainda não são renderizados nesta etapa."
-    }
 
+def process_video(job_id, video_path, clip_duration, quantity, video_format):
+    job_dir = BASE_DIR / job_id
 
-# ==========================================
-# HOME
-# ==========================================
+    try:
+        update_job(
+            job_id,
+            status="processing",
+            progress=5,
+            message="Preparando o vídeo..."
+        )
+
+        total_duration = get_duration(video_path)
+
+        if total_duration < 5:
+            raise RuntimeError("O vídeo é muito curto.")
+
+        positions, total_duration = analyze_audio(
+            video_path,
+            job_dir,
+            clip_duration,
+            quantity
+        )
+
+        update_job(
+            job_id,
+            progress=35,
+            message="Selecionando os melhores momentos..."
+        )
+
+        clips = []
+        video_filter = make_filter(video_format)
+
+        for index, center in enumerate(positions):
+            actual_duration = min(clip_duration, total_duration)
+
+            start = max(
+                0,
+                min(
+                    center - actual_duration / 2,
+                    total_duration - actual_duration
+                )
+            )
+
+            filename = f"clip_{index + 1:02d}.mp4"
+            output_path = job_dir / filename
+
+            update_job(
+                job_id,
+                progress=35 + int((index / max(1, len(positions))) * 55),
+                message=f"Gerando corte {index + 1} de {len(positions)}..."
+            )
+
+            result = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-ss", str(start),
+                    "-i", str(video_path),
+                    "-t", str(actual_duration),
+                    "-vf", video_filter,
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-crf", "25",
+                    "-c:a", "aac",
+                    "-b:a", "128k",
+                    "-movflags", "+faststart",
+                    str(output_path)
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1800
+            )
+
+            if result.returncode != 0 or not output_path.exists():
+                raise RuntimeError(
+                    f"Erro ao gerar o corte {index + 1}."
+                )
+
+            clips.append({
+                "title": f"Melhor momento {index + 1}",
+                "duration": f"{actual_duration:.0f} segundos",
+                "start": round(start, 2),
+                "end": round(start + actual_duration, 2),
+                "downloadUrl": f"/jobs/{job_id}/clips/{filename}",
+                "previewUrl": f"/jobs/{job_id}/clips/{filename}"
+            })
+
+        video_path.unlink(missing_ok=True)
+
+        update_job(
+            job_id,
+            status="completed",
+            progress=100,
+            message="Todos os cortes foram gerados!",
+            clips=clips
+        )
+
+    except Exception as error:
+        video_path.unlink(missing_ok=True)
+
+        update_job(
+            job_id,
+            status="error",
+            progress=0,
+            message="Não foi possível processar o vídeo.",
+            error=str(error)
+        )
+
 
 @app.get("/")
 def home():
-
     return {
         "status": "online",
         "name": "CLIPSTUDIO",
-        "version": "2.1.0",
-        "storage": "Backblaze B2",
-        "region": B2_REGION,
-        "message": "Servidor funcionando!"
+        "version": APP_VERSION,
+        "message": "Servidor funcionando sem armazenamento externo."
     }
 
 
 @app.get("/health")
 def health():
+    return {
+        "status": "online",
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "ffprobe": shutil.which("ffprobe") is not None
+    }
+
+
+@app.post("/analyze-upload")
+async def analyze_upload(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    duration: int = Form(60),
+    quantity: int = Form(5),
+    format: str = Form("9:16"),
+    template: str = Form("general")
+):
+    filename = Path(file.filename or "video.mp4")
+    extension = filename.suffix.lower()
+
+    if extension not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Formato não permitido. Envie MP4, MOV, MKV, WEBM ou AVI."
+        )
+
+    if duration not in [30, 45, 60, 90]:
+        raise HTTPException(status_code=400, detail="Duração inválida.")
+
+    if quantity not in [3, 5, 10]:
+        raise HTTPException(status_code=400, detail="Quantidade inválida.")
+
+    if format not in ["9:16", "1:1", "16:9"]:
+        raise HTTPException(status_code=400, detail="Formato de corte inválido.")
+
+    job_id = uuid.uuid4().hex
+    job_dir = BASE_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    video_path = job_dir / f"source{extension}"
+    file_size = 0
+
+    try:
+        with video_path.open("wb") as destination:
+            while True:
+                chunk = await file.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                file_size += len(chunk)
+
+                if file_size > MAX_FILE_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Vídeo muito grande. Limite inicial: 180 MB."
+                    )
+
+                destination.write(chunk)
+
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+    finally:
+        await file.close()
+
+    if file_size == 0:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail="Arquivo vazio.")
+
+    with jobs_lock:
+        jobs[job_id] = {
+            "status": "queued",
+            "progress": 0,
+            "message": "Vídeo recebido. Preparando análise...",
+            "clips": [],
+            "error": None,
+            "created_at": time.time()
+        }
+
+    background_tasks.add_task(
+        process_video,
+        job_id,
+        video_path,
+        duration,
+        quantity,
+        format
+    )
 
     return {
-        "status": "healthy",
-        "storage_configured": True,
-        "region": B2_REGION
+        "success": True,
+        "job_id": job_id,
+        "status": "queued",
+        "message": "Vídeo recebido com sucesso."
     }
+
+
+@app.get("/jobs/{job_id}")
+def job_status(job_id: str):
+    with jobs_lock:
+        job = jobs.get(job_id)
+
+        if not job:
+            raise HTTPException(status_code=404, detail="Processamento não encontrado.")
+
+        return {
+            "job_id": job_id,
+            "status": job["status"],
+            "progress": job["progress"],
+            "message": job["message"],
+            "clips": job["clips"],
+            "error": job["error"]
+        }
+
+
+@app.get("/jobs/{job_id}/clips/{filename}")
+def download_clip(job_id: str, filename: str):
+    if Path(filename).name != filename or not filename.endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="Arquivo inválido.")
+
+    with jobs_lock:
+        job = jobs.get(job_id)
+
+        if not job or job["status"] != "completed":
+            raise HTTPException(status_code=404, detail="Corte não encontrado.")
+
+        allowed = any(
+            clip["downloadUrl"].endswith("/" + filename)
+            for clip in job["clips"]
+        )
+
+    if not allowed:
+        raise HTTPException(status_code=404, detail="Corte não encontrado.")
+
+    path = BASE_DIR / job_id / filename
+
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Arquivo temporário expirou.")
+
+    return FileResponse(
+        path,
+        media_type="video/mp4",
+        filename=filename
+    )
